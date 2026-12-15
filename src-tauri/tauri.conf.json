@@ -1,0 +1,33 @@
+{
+  "productName": "SpyDrive",
+  "version": "0.4.0",
+  "identifier": "app.spydrive.desktop",
+  "build": {
+    "frontendDist": "../dist",
+    "beforeBuildCommand": "npm.cmd run build",
+    "beforeDevCommand": "npm.cmd run dev",
+    "devUrl": "http://localhost:5173"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "SpyDrive",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 940,
+        "minHeight": 640,
+        "theme": "Dark",
+        "backgroundColor": "#0d1016",
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"]
+  }
+}

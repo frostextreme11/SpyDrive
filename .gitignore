@@ -1,0 +1,46 @@
+# Dependencies and build output
+/node_modules/
+/dist/
+/target/
+/src-tauri/target/
+/src-tauri/gen/
+/coverage/
+*.tsbuildinfo
+.vite/
+*.exe
+*.msi
+*.msix
+*.pdb
+*.dmp
+*.zip
+*.log
+*.tmp
+*.bak
+
+# Local scan data, WebView profiles and development credentials
+*.sqlite*
+*.db
+*.db-*
+*.WebView2/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.keystore
+.npmrc
+
+# Editor, code intelligence and OS metadata
+.codegraph/
+.cursor/
+.idea/
+.vscode/
+.vs/
+*.suo
+*.user
+*.swp
+.DS_Store
+Thumbs.db
+Desktop.ini

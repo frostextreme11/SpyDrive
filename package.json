@@ -1,0 +1,32 @@
+{
+  "name": "spydrive",
+  "private": true,
+  "type": "module",
+  "version": "0.4.0",
+  "scripts": {
+    "test:live": "npm run build && node --test live.test.mjs",
+    "dev": "vite --port 5173 --strictPort",
+    "build": "tsc --noEmit && vite build",
+    "desktop": "tauri dev",
+    "release": "npm run build && cargo build --release --manifest-path src-tauri/Cargo.toml"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "lucide-react": "^1.92.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "jsdom": "^29.1.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "prettier": "^3.10.3",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.4"
+  },
+  "license": "MIT",
+  "repository": "github:frostextreme11/SpyDrive"
+}
