@@ -23,7 +23,7 @@ pub fn stamp(m: &fs::Metadata) -> u64 {
     m.last_write_time().saturating_sub(116444736000000000) / 10000000
 }
 
-#[derive(Clone, Copy, PartialEq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Safety {
     Protected,
     Caution,
@@ -180,6 +180,7 @@ pub fn valid(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Node {
     pub name: Box<str>,
     pub parent: u32,
@@ -246,15 +247,14 @@ impl Index {
         self.detach(id, false)
     }
     // Keep numeric IDs stable for every other item. Never reuse a removed ID.
-    pub fn deleted(&mut self, id: u32) {
+    pub fn deleted(&mut self, id: u32, parent_modified: Option<u64>) {
         let parent = self.nodes[id as usize].parent as usize;
         self.detach(id, true);
-        // Deleting a child changes the containing directory's write time.
-        if let Ok(meta) = fs::symlink_metadata(self.path(parent as u32)) {
-            self.nodes[parent].modified = stamp(&meta);
+        if let Some(time) = parent_modified {
+            self.nodes[parent].modified = time;
         }
     }
-    fn detach(&mut self, id: u32, removed: bool) {
+    pub(crate) fn detach(&mut self, id: u32, removed: bool) {
         let n = &self.nodes[id as usize];
         if id == 0 || n.ignored || n.removed {
             return;
@@ -343,7 +343,7 @@ pub struct Preview {
 }
 impl Preview {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let index = walk(path, &Control::default(), true)?;
+        let index = walk(path, &Control::default(), true, None)?;
         let folders = index
             .nodes
             .iter()
@@ -496,10 +496,16 @@ impl Control {
         }
     }
 }
+#[cfg(test)]
 pub fn scan(root: &Path, c: &Control) -> Result<Index, String> {
-    walk(root, c, false)
+    walk(root, c, false, None)
 }
-fn walk(root: &Path, c: &Control, shallow: bool) -> Result<Index, String> {
+pub(crate) fn walk(
+    root: &Path,
+    c: &Control,
+    shallow: bool,
+    mut prior: Option<&mut crate::snapshots::Baseline>,
+) -> Result<Index, String> {
     valid(root)?;
     let meta = fs::metadata(root).map_err(|e| e.to_string())?;
     if !meta.is_dir() {
@@ -540,6 +546,7 @@ fn walk(root: &Path, c: &Control, shallow: bool) -> Result<Index, String> {
             db.omit(id);
             continue;
         }
+        let mut previous = prior.as_deref_mut().and_then(|b| b.entries(&path));
         let protected = db.nodes[i].safety == Protected
             && (system(&path)
                 || path
@@ -624,6 +631,31 @@ fn walk(root: &Path, c: &Control, shallow: bool) -> Result<Index, String> {
             if name.ends_with([' ', '.']) {
                 db.skip(i);
                 continue;
+            }
+            // Match only verified direct entries. Always enumerate subdirectories:
+            // editing a file in place need not change any ancestor's timestamp.
+            if let Some(old) = previous.as_mut().and_then(|rows| rows.matching(&name)) {
+                if !m.is_dir()
+                    && !old.dir
+                    && old.size == m.len()
+                    && old.modified == stamp(&m)
+                    && old.attrs == m.file_attributes()
+                    && !name
+                        .as_bytes()
+                        .last_chunk::<3>()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".db"))
+                    && (!protected || old.safety == Protected)
+                {
+                    batch_bytes += old.size;
+                    batch_files += 1;
+                    let reused = Node {
+                        name: std::mem::take(&mut old.name),
+                        parent: id,
+                        ..*old
+                    };
+                    db.nodes.push(reused);
+                    continue;
+                }
             }
             let safety = if protected || (id == 0 && m.is_dir() && system(&path.join(&name))) {
                 Protected

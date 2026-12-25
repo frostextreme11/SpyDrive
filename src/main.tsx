@@ -31,6 +31,8 @@ import {
   within,
   Drive,
   Summary,
+  Row,
+  Saved,
   Progress,
   size,
   num,
@@ -45,6 +47,7 @@ const navigation = [
   ["large", "File besar", FileStack],
   ["map", "Peta ruang", ChartPie],
   ["clean", "Pembersihan", Brush],
+  ["growth", "Pertumbuhan", ChartNoAxesCombined],
   ["history", "Riwayat", History],
 ] as const;
 const modes = ["Eco", "Balanced", "Turbo"];
@@ -111,6 +114,68 @@ function App() {
     [message, setMessage] = useState(""),
     [log, setLog] = useState(readLog);
   const [working, setWorking] = useState(false);
+  const [deleting, setDeleting] = useState(0);
+  const deletePending = useRef(false);
+  const [removed, setRemoved] = useState<string[]>([]);
+  async function deleteItems(rows: Row[], permanent: boolean) {
+    if (
+      !summary ||
+      running.current ||
+      working ||
+      deletePending.current ||
+      !rows.length
+    )
+      return;
+    deletePending.current = true;
+    setDeleting(rows.length);
+    try {
+      const result = await invoke<{
+        totals: Pick<Summary, "bytes" | "files" | "folders">;
+        removed: string[];
+        failed: string[];
+      } | null>("delete_items", {
+        generation: summary.generation,
+        items: rows.map((r) => ({ id: r.id, expected: r.path })),
+        permanent,
+        english: locale() === "en-US",
+      });
+      if (!result) return;
+      const { totals, removed: gone, failed } = result;
+      setSummary((current) =>
+        current?.generation === summary.generation
+          ? { ...current, ...totals, report: undefined, saved: undefined }
+          : current,
+      );
+      setRemoved(gone);
+      // Use the location at completion. The user can move during the Shell operation.
+      setLocation((current) => {
+        const parent = gone.find((path) => within(current, path));
+        return parent
+          ? parent.slice(0, Math.max(3, parent.lastIndexOf("\\")))
+          : current;
+      });
+      refresh();
+      listScans();
+      toast(
+        counted(gone.length, "item") +
+          " " +
+          t("dihapus.") +
+          " " +
+          (failed.length
+            ? counted(failed.length, "item") +
+              " " +
+              t("belum dihapus.") +
+              " " +
+              failed[0]
+            : t("Ukuran diperbarui.")),
+      );
+    } catch (e) {
+      toast(e);
+    } finally {
+      deletePending.current = false;
+      setDeleting(0);
+    }
+  }
   const timer = useRef<number>(0);
   function toast(msg: unknown) {
     setMessage(t(String(msg)));
@@ -124,7 +189,95 @@ function App() {
       .catch(toast)
       .finally(() => setLoading(false));
   }
-  useEffect(refresh, []);
+  const [saved, setSaved] = useState<Saved[]>([]);
+  const [opening, setOpening] = useState("");
+  function listScans() {
+    invoke<Saved[]>("saved_scans").then(setSaved).catch(toast);
+  }
+  useEffect(() => {
+    refresh();
+    listScans();
+  }, []);
+  async function restore(root: string) {
+    if (running.current || working || deletePending.current) return;
+    setOpening(root);
+    setWorking(true);
+    try {
+      const result = await invoke<Summary>("restore_scan", { root });
+      setSummary(result);
+      setRemoved([]);
+      setIgnored([]);
+      browse(root);
+      if (target !== "explore") setView(target);
+    } catch (e) {
+      toast(e);
+    } finally {
+      setWorking(false);
+      setOpening("");
+    }
+  }
+  async function clearHistory() {
+    if (deletePending.current) return;
+    if (!confirm(t("Hapus riwayat dan semua indeks lokal?"))) return;
+    setWorking(true);
+    try {
+      await invoke("clear_scans");
+      localStorage.removeItem("historyLog");
+      setLog([]);
+      setSaved([]);
+      if (summary?.cached) {
+        setSummary(undefined);
+        setLocation("");
+      } else if (summary)
+        setSummary({ ...summary, saved: undefined, report: undefined });
+    } catch (e) {
+      toast(e);
+    } finally {
+      setWorking(false);
+    }
+  }
+  function savedList() {
+    if (!saved.length) return null;
+    return (
+      <>
+        <h2>
+          {t("Indeks tersimpan")}
+          <em>{size(saved.reduce((sum, s) => sum + s.bytes, 0))}</em>
+        </h2>
+        {saved.map((s) => (
+          <article className="record flex items-center gap-4" key={s.root}>
+            <div className="symbol">
+              <Layers />
+            </div>
+            <div className="flex-1 min-w-0">
+              <b className="block truncate" title={s.root}>
+                {s.root}
+              </b>
+              <small>
+                {new Date(s.time).toLocaleString(locale())} ·{" "}
+                {t("Ukuran indeks")} {size(s.bytes)}
+              </small>
+            </div>
+            <button
+              disabled={!!busy || !!deleting}
+              className="outline"
+              onClick={() => restore(s.root)}
+            >
+              <FolderOpen />
+              {opening === s.root ? t("Membuka…") : t("Buka indeks")}
+            </button>
+            <button
+              disabled={!!busy || !!deleting}
+              title={t("Pindai ulang")}
+              onClick={() => scan(s.root, target)}
+            >
+              <RefreshCw />
+            </button>
+          </article>
+        ))}
+      </>
+    );
+  }
   useEffect(() => {
     if (!busy) return;
     let active = true;
@@ -151,7 +304,12 @@ function App() {
       browse(root);
       return;
     }
+    if (deletePending.current) {
+      toast("Tunggu penghapusan selesai sebelum memindai.");
+      return;
+    }
     if (working) return;
+    setRemoved([]);
     running.current = true;
     scanToken.current = crypto.getRandomValues(new Uint32Array(4)).join("-");
     setIgnored([]);
@@ -169,12 +327,16 @@ function App() {
         mode,
         token: scanToken.current,
       });
-      result.time = Date.now();
+      result.time ??= Date.now();
+      listScans();
       setIgnored(result.ignored ?? []);
       setSummary(result);
       setComplete(root);
       setTarget("explore");
-      const entries = [result, ...readLog()].slice(0, 24);
+      const entries = [{ ...result, report: undefined }, ...readLog()].slice(
+        0,
+        24,
+      );
       setLog(entries);
       try {
         localStorage.historyLog = JSON.stringify(entries);
@@ -201,7 +363,10 @@ function App() {
   async function pick() {
     try {
       const path = await invoke<string | null>("pick");
-      if (path) scan(path, target);
+      if (path) {
+        if (deleting) browse(path);
+        else scan(path, target);
+      }
     } catch (e) {
       toast(e);
     }
@@ -403,11 +568,26 @@ function App() {
           >
             <Settings2 />
             {t("Pengaturan")}
-            <span>v0.4</span>
+            <span>v0.7</span>
           </button>
         </footer>
       </aside>
-      <main inert={working || settings} className={busy ? "has-scan" : ""}>
+      <main
+        inert={working || settings}
+        className={busy || deleting ? "has-scan" : ""}
+      >
+        {deleting > 0 && (
+          <div className="livebar" role="status">
+            <Trash2 />
+            <b>
+              {t("Menghapus")} · {counted(deleting, "item")}
+            </b>
+            <small>{t("Anda tetap bisa menjelajahi folder dan drive.")}</small>
+            <div className="track">
+              <i />
+            </div>
+          </div>
+        )}
         {busy && (
           <div className="livebar">
             <div className="symbol">
@@ -491,7 +671,7 @@ function App() {
               </button>
               <button className="primary" onClick={pick}>
                 <FolderSearch />
-                {busy ? t("Buka folder") : t("Pindai folder")}
+                {busy || deleting ? t("Buka folder") : t("Pindai folder")}
               </button>
             </header>
             <div className="hero card">
@@ -574,9 +754,15 @@ function App() {
                         <small>{t("tersedia")}</small>
                       </div>
                     </div>
-                    <button onClick={() => scan(d.path, target)}>
+                    <button
+                      onClick={() =>
+                        deleting ? browse(d.path) : scan(d.path, target)
+                      }
+                    >
                       <ScanLine />
-                      {busy ? t("Jelajahi drive") : t("Pindai drive")}
+                      {busy || deleting
+                        ? t("Jelajahi drive")
+                        : t("Pindai drive")}
                       <ChevronRight />
                     </button>
                   </article>
@@ -590,6 +776,7 @@ function App() {
                   : t("Tidak ada drive lokal yang terbaca.")}
               </p>
             )}
+            {savedList()}
             <h2>
               {t("Pemindaian terakhir")}
               <button onClick={() => go("history")}>
@@ -605,6 +792,12 @@ function App() {
               </div>
             )}
           </section>
+        ) : view === "growth" && summary ? (
+          <Growth
+            summary={summary}
+            browse={browse}
+            scan={() => scan(summary.root, "growth")}
+          />
         ) : view === "history" ? (
           <section>
             <header>
@@ -617,19 +810,17 @@ function App() {
                 </p>
               </div>
               <button
-                disabled={!log.length}
+                disabled={
+                  !!busy || !!deleting || (!saved.length && !log.length)
+                }
                 className="outline"
-                onClick={() => {
-                  if (confirm(t("Hapus seluruh riwayat lokal?"))) {
-                    localStorage.removeItem("historyLog");
-                    setLog([]);
-                  }
-                }}
+                onClick={clearHistory}
               >
                 <Trash2 />
                 {t("Hapus riwayat")}
               </button>
             </header>
+            {savedList()}
             {log.length ? (
               history(log)
             ) : (
@@ -659,17 +850,12 @@ function App() {
               title={title(view)!}
               go={go}
               notify={toast}
-              rescan={() => scan(activeSummary.root, view)}
-              working={setWorking}
+              rescan={(folder) => scan(folder || activeSummary.root, view)}
+              deleting={deleting > 0}
+              deleteItems={deleteItems}
+              removed={removed}
               bindings={bindings}
               settings={settings}
-              deleted={(totals) => {
-                setSummary((current) =>
-                  current ? { ...current, ...totals } : current,
-                );
-                refresh();
-                toast(t("Item dihapus. Ukuran diperbarui."));
-              }}
             />
           )
         )}
@@ -694,6 +880,125 @@ function App() {
         </button>
       )}
     </div>
+  );
+}
+function Growth({
+  summary: s,
+  browse,
+  scan,
+}: {
+  summary: Summary;
+  browse: (path: string) => void;
+  scan: () => void;
+}) {
+  const [tab, setTab] = useState(0);
+  const r = s.report;
+  const delta = (value: number) =>
+    (value > 0 ? "+" : value < 0 ? "−" : "") + size(Math.abs(value));
+  const rows =
+    r?.changes.filter(
+      (x) => !tab || (tab === 1 ? x.after > x.before : x.after < x.before),
+    ) || [];
+  const max = rows.length ? Math.abs(rows[0].after - rows[0].before) : 1;
+  return (
+    <section className="growth">
+      <header>
+        <div>
+          <h1>{t("Pertumbuhan")}</h1>
+          <p className="truncate" title={s.root}>
+            {s.root} · {new Date(s.time).toLocaleString(locale())}
+          </p>
+        </div>
+        <button className="primary" onClick={scan}>
+          <RefreshCw />
+          {t("Pindai ulang")}
+        </button>
+      </header>
+      {!r?.comparedAt ? (
+        <div className="empty">
+          <ChartNoAxesCombined />
+          {t(
+            "Pindai lokasi yang sama dua kali tanpa mengabaikan folder untuk membandingkan ukuran.",
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="card growth-summary">
+            <div>
+              <small>{new Date(r.comparedAt).toLocaleString(locale())}</small>
+              <b>{size(r.previousBytes)}</b>
+            </div>
+            <div>
+              <small>{t("Hasil terbaru")}</small>
+              <b>{size(s.bytes)}</b>
+            </div>
+            <div>
+              <small>{t("Perubahan total")}</small>
+              <b className={s.bytes > r.previousBytes ? "plus" : "minus"}>
+                {delta(s.bytes - r.previousBytes)}
+              </b>
+            </div>
+          </div>
+          {r.incomplete && (
+            <p className="warn">
+              {t(
+                "Ada item yang dilewati. Perubahan akses dapat memengaruhi hasil.",
+              )}
+            </p>
+          )}
+          <h2>{t("Perubahan per folder")}</h2>
+          <p>
+            {t(
+              "Hanya file langsung di tiap folder. Menampilkan hingga 20 kenaikan dan 20 penurunan terbesar.",
+            )}
+          </p>
+          <div className="flex gap-2 my-4">
+            {["Semua", "Bertambah", "Berkurang"].map((label, i) => (
+              <button
+                key={i}
+                className={i === tab ? "primary" : "outline"}
+                onClick={() => setTab(i)}
+              >
+                {t(label)}
+              </button>
+            ))}
+          </div>
+          {!rows.length && (
+            <div className="empty">
+              {t("Tidak ada perubahan ukuran dalam kategori ini.")}
+            </div>
+          )}
+          {rows.map((x) => (
+            <button
+              className="record growth-row"
+              disabled={!x.exists}
+              key={x.path}
+              onClick={() => browse(x.path)}
+            >
+              <FolderOpen />
+              <div className="min-w-0 text-left">
+                <span className="block truncate" title={x.path}>
+                  {x.path}
+                </span>
+                <small>
+                  {size(x.before)} → {size(x.after)}{" "}
+                  {!x.exists && t("· Tidak ada di indeks terbaru")}
+                </small>
+              </div>
+              <div className={x.after > x.before ? "plus" : "minus"}>
+                <b>{delta(x.after - x.before)}</b>
+                <i
+                  style={{
+                    width: (100 * Math.abs(x.after - x.before)) / max + "%",
+                  }}
+                />
+              </div>
+              <ChevronRight />
+            </button>
+          ))}
+        </>
+      )}
+    </section>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

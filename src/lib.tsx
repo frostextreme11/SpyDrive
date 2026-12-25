@@ -16,7 +16,17 @@ export type Drive = {
 export function within(path: string, root: string) {
   return path === root || path.startsWith(root.replace(/\\+$/, "") + "\\");
 }
+export type Saved = { root: string; time: number; bytes: number };
 export type Summary = {
+  cached?: boolean;
+  saved?: boolean;
+  report?: {
+    previousBytes: number;
+    comparedAt: number;
+    incomplete: boolean;
+    reused: number;
+    changes: { path: string; before: number; after: number; exists: boolean }[];
+  };
   ignored?: string[];
   root: string;
   bytes: number;

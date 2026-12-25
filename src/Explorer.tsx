@@ -1,4 +1,5 @@
-import { Bindings, Command, keyCode } from "./Preferences";
+import { Thumbnail } from "./Thumbnail";
+import { Bindings, Command, keyCode, shortcut } from "./Preferences";
 import { counted, t, locale } from "./language";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -27,6 +28,8 @@ import {
   EyeOff,
   AlertTriangle,
   FolderMinus,
+  LayoutGrid,
+  List,
 } from "lucide-react";
 import {
   Summary,
@@ -40,7 +43,6 @@ import {
   Badge,
   badges,
 } from "./lib";
-type Totals = Pick<Summary, "bytes" | "files" | "folders">;
 type Props = {
   settings: boolean;
   bindings: Bindings;
@@ -54,9 +56,10 @@ type Props = {
   title: string;
   go: (v: string) => void;
   notify: (msg: unknown) => void;
-  rescan: () => void;
-  working: (b: boolean) => void;
-  deleted: (totals: Totals) => void;
+  rescan: (folder?: string) => void;
+  deleting: boolean;
+  deleteItems: (rows: Row[], permanent: boolean) => Promise<void>;
+  removed: string[];
 };
 function icon(r: Row) {
   if (r.dir) return <Folder color="#ffcc65" fill="#e8ae47" />;
@@ -85,11 +88,25 @@ export function Explorer({
   go,
   notify,
   rescan,
-  working,
-  deleted,
+  deleting,
+  deleteItems,
+  removed,
   bindings,
   settings,
 }: Props) {
+  const [gridMode, setGridMode] = useState(
+    () => localStorage.getItem("fileView") === "grid",
+  );
+  const viewable = ["explore", "large", "clean"].includes(view);
+  const grid = gridMode && viewable;
+  function layout(value: boolean) {
+    setGridMode(value);
+    localStorage.setItem("fileView", value ? "grid" : "list");
+  }
+  function hint(label: string, cmd: Command) {
+    const keys = shortcut(bindings, cmd);
+    return keys ? label + " (" + keys + ")" : label;
+  }
   const preview = s.generation === 0;
   const excluded = (path: string) => ignored.some((root) => within(path, root));
   const insideIgnored = excluded(location);
@@ -113,6 +130,7 @@ export function Explorer({
   const [failure, setFailure] = useState("");
   const [reload, setReload] = useState(0);
   const lastLoad = useRef("");
+  const lastRemoval = useRef(removed);
   const [address, edit] = useState<string | null>(null);
   const addressInput = useRef<HTMLInputElement>(null);
   const addressVersion = useRef(0);
@@ -156,9 +174,44 @@ export function Explorer({
     [desc, setDesc] = useState(true);
   const [page, setPage] = useState<Page>(),
     [offset, setOffset] = useState(0),
-    [selected, select] = useState<Row>(),
+    [chosen, setChosen] = useState<Row[]>([]),
     [menu, setMenu] = useState<{ x: number; y: number; r: Row }>(),
     [detail, setDetail] = useState<Row>();
+  const selected = chosen.at(-1);
+  const anchor = useRef<number | undefined>(undefined);
+  const clicking = useRef(false);
+  function select(r?: Row) {
+    anchor.current = r?.id;
+    setChosen(r ? [r] : []);
+  }
+  function includes(r: Row) {
+    return chosen.some((x) => x.id === r.id && x.path === r.path);
+  }
+  function group(r: Row) {
+    return includes(r) ? chosen : [r];
+  }
+  function choose(r: Row, ctrl: boolean, shift: boolean) {
+    if (!preview && shift && anchor.current !== undefined) {
+      const a = rows.findIndex((x) => x.id === anchor.current);
+      const b = rows.indexOf(r);
+      if (a >= 0 && b >= 0) {
+        const range = rows.slice(Math.min(a, b), Math.max(a, b) + 1);
+        if (b < a) range.reverse();
+        setChosen(
+          ctrl
+            ? [...chosen.filter((x) => !range.includes(x)), ...range]
+            : range,
+        );
+        return;
+      }
+    }
+    if (!preview && ctrl) {
+      anchor.current = r.id;
+      setChosen(
+        includes(r) ? chosen.filter((x) => x.id !== r.id) : [...chosen, r],
+      );
+    } else select(r);
+  }
   const input = useRef<HTMLInputElement>(null);
   const map = view === "map",
     folder = view === "explore" || map;
@@ -205,9 +258,15 @@ export function Explorer({
   useEffect(() => {
     let active = true,
       timer = 0;
-    setPage(undefined);
+    // Keep scroll position and any new selection when a background job finishes.
+    const updating = lastRemoval.current !== removed && removed.length > 0;
+    lastRemoval.current = removed;
+    if (!updating) {
+      setPage(undefined);
+      select(undefined);
+    }
+    setMenu(undefined);
     setFailure("");
-    select(undefined);
     async function load() {
       if (!active) return;
       const key = JSON.stringify([location, reload, s.generation, live]);
@@ -225,13 +284,24 @@ export function Explorer({
           setOffset(Math.max(0, offset - (map ? 24 : 120)));
           return;
         }
+        if (updating) {
+          setChosen((old) =>
+            old.flatMap((x) =>
+              p.rows.filter((r) => r.id === x.id && r.path === x.path),
+            ),
+          );
+        }
         setPage(p);
         setDetail((old) =>
           old ? p.rows.find((r) => r.path === old.path) || old : old,
         );
         if (preview && live) timer = window.setTimeout(load, 420);
       } catch (err) {
-        if (active) setFailure(t(String(err)));
+        if (active) {
+          setFailure(t(String(err)));
+          setPage(undefined);
+          select(undefined);
+        }
       }
     }
     load();
@@ -239,7 +309,14 @@ export function Explorer({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [query, offset, s.generation, location, live, reload]);
+  }, [query, offset, s.generation, location, live, reload, removed]);
+  useEffect(() => {
+    if (!removed.length) return;
+    const kept = (p: string) => !removed.some((root) => within(p, root));
+    setTrail((old) => old.filter(kept));
+    setForward((old) => old.filter(kept));
+    setDetail((old) => (old && kept(old.path) ? old : undefined));
+  }, [removed]);
   function navigate(path: string) {
     if (!folder) go("explore");
     if (location !== path) {
@@ -260,11 +337,15 @@ export function Explorer({
     clear();
   }
   const blocked = (r: Row) =>
-    preview || r.ignored || r.partial || r.safety === "Protected";
-  const pending = useRef(false);
+    preview ||
+    s.cached ||
+    r.ignored ||
+    excluded(r.path) ||
+    r.partial ||
+    r.safety === "Protected";
+
   async function act(r: Row, kind: string) {
     setMenu(undefined);
-    if (pending.current) return;
     if (kind === "open" && r.dir) {
       navigate(r.path);
       return;
@@ -278,12 +359,25 @@ export function Explorer({
       }
       return;
     }
+    if ((kind === "trash" || kind === "permanent") && s.cached) {
+      notify(t("Perbarui indeks sebelum menghapus."));
+      return;
+    }
     if ((kind === "trash" || kind === "permanent") && preview) {
       notify(t("Penghapusan tersedia setelah lokasi selesai dipindai."));
       return;
     }
-    if ((kind === "trash" || kind === "permanent") && blocked(r)) {
-      notify(t("Item dilindungi atau hasil belum lengkap."));
+    if (kind === "trash" || kind === "permanent") {
+      const targets = group(r);
+      if (deleting) {
+        notify(t("Tunggu operasi sebelumnya"));
+        return;
+      }
+      if (targets.some(blocked)) {
+        notify(t("Item dilindungi atau hasil belum lengkap."));
+        return;
+      }
+      await deleteItems(targets, kind === "permanent");
       return;
     }
     if (
@@ -297,32 +391,15 @@ export function Explorer({
       )
     )
       return;
-    pending.current = true;
-    working(true);
     try {
-      const totals = await invoke<Totals | null>("action", {
+      await invoke("action", {
         id: r.id,
         expected: r.path,
         generation: s.generation,
         kind,
-        english: locale() === "en-US",
       });
-      if (totals) {
-        deleted(totals);
-        select(undefined);
-        setDetail(undefined);
-        setReload((v) => v + 1);
-        const contains = (p: string) => !within(p, r.path);
-        setTrail((old) => old.filter(contains));
-        setForward((old) => old.filter(contains));
-        if (r.dir && within(location, r.path))
-          navigate(r.path.slice(0, Math.max(3, r.path.lastIndexOf("\\"))));
-      }
     } catch (e) {
       notify(e);
-    } finally {
-      working(false);
-      pending.current = false;
     }
   }
   useEffect(() => {
@@ -347,12 +424,63 @@ export function Explorer({
         case "address":
           focusAddress();
           break;
+        case "view":
+          if (viewable) layout(!grid);
+          break;
+        case "refresh":
+          if (preview) setReload((v) => v + 1);
+          else rescan();
+          break;
+        case "selectAll":
+          if (!map && !preview && rows.length) {
+            anchor.current = rows[0].id;
+            setChosen(rows);
+          }
+          break;
+        case "open":
+        case "trash":
+        case "permanent":
+        case "copy":
+          if (selected) void act(selected, command);
+          break;
+        case "previous":
+        case "next":
+        case "left":
+        case "right": {
+          if (map || !rows.length) return false;
+          const cards = document.querySelectorAll<HTMLElement>(".table .item");
+          const index = rows.findIndex((r) => r.id === selected?.id);
+          if (!grid && (command === "left" || command === "right"))
+            return false;
+          const columns = grid
+            ? Math.max(
+                1,
+                Array.from(cards).filter(
+                  (el) => el.offsetTop === cards[0].offsetTop,
+                ).length,
+              )
+            : 1;
+          const delta =
+            command === "previous"
+              ? -columns
+              : command === "next"
+                ? columns
+                : command === "left"
+                  ? -1
+                  : 1;
+          const dest =
+            index === -1
+              ? 0
+              : Math.max(0, Math.min(rows.length - 1, index + delta));
+          cards[dest]?.focus();
+          select(rows[dest]);
+          break;
+        }
       }
       return true;
     }
     function mouse(e: MouseEvent) {
-      if (e.button === 0 || e.button === 2 || pending.current || detail || menu)
-        return;
+      if (e.button === 0 || e.button === 2 || detail || menu) return;
       const cmd = bindings["mouse" + e.button];
       if (!cmd || cmd === "off") return;
       e.preventDefault();
@@ -362,90 +490,45 @@ export function Explorer({
       if (e.key === "Escape") {
         addressVersion.current++;
         edit(null);
+        if (!menu && !detail && address === null) select(undefined);
         setMarked([]);
         setMenu(undefined);
         setDetail(undefined);
         return;
       }
-      if (detail || pending.current || menu) {
+      if (detail || menu) {
         if (e.key === "F5") e.preventDefault();
         return;
       }
-      const lower = e.key.toLowerCase();
-      if (
-        folder &&
-        ((e.ctrlKey && !e.shiftKey && lower === "l") ||
-          (e.altKey && lower === "d") ||
-          e.key === "F4")
-      ) {
-        e.preventDefault();
-        focusAddress();
-        return;
-      }
-      if ((e.ctrlKey && !e.shiftKey && lower === "f") || e.key === "F3") {
-        e.preventDefault();
-        run("find");
-        return;
-      }
-      if (
+      if (e.defaultPrevented || e.isComposing || e.metaKey) return;
+      const cmd = bindings[keyCode(e)];
+      const editing =
         (e.target instanceof HTMLInputElement &&
           e.target.type !== "checkbox") ||
-        e.target instanceof HTMLSelectElement
+        e.target instanceof HTMLSelectElement;
+      // Plain keys always belong to text fields, even after custom remapping.
+      const modified = e.ctrlKey || e.altKey || /^F\d+$/.test(e.key);
+      if (
+        editing &&
+        (!modified || !["address", "find", "view"].includes(cmd))
       ) {
         if (e.key === "F5") e.preventDefault();
         return;
       }
-      if (!e.repeat && run(bindings[keyCode(e)])) {
-        e.preventDefault();
-        return;
-      }
-      if (e.key === "F5") {
-        e.preventDefault();
-        if (!e.repeat) {
-          if (preview) setReload((v) => v + 1);
-          else rescan();
-        }
-        return;
-      }
-      if (e.key === "Backspace" || (e.altKey && e.key === "ArrowLeft")) {
-        e.preventDefault();
-        if (!e.repeat) run("back");
-        return;
-      }
-      if (e.altKey && e.key === "ArrowRight") {
-        e.preventDefault();
-        run("forward");
-        return;
-      }
-      if (e.altKey && e.key === "ArrowUp") {
-        e.preventDefault();
-        run("up");
-        return;
-      }
+      if (cmd === "copy" && window.getSelection()?.toString()) return;
+      if (e.key === "Enter" && e.target instanceof HTMLButtonElement) return;
       if (
-        (e.key === "ArrowDown" || e.key === "ArrowUp") &&
-        !map &&
-        rows.length
-      ) {
+        e.key === "F5" ||
+        e.key === "Backspace" ||
+        (e.altKey && ["ArrowLeft", "ArrowRight"].includes(e.key))
+      )
         e.preventDefault();
-        const index = rows.findIndex((r) => r.id === selected?.id);
-        const i = Math.max(
-          0,
-          Math.min(rows.length - 1, index + (e.key === "ArrowDown" ? 1 : -1)),
-        );
-        document.querySelectorAll<HTMLElement>(".table .item")[i]?.focus();
+      if (!cmd || cmd === "off") return;
+      if (e.repeat && !["next", "previous", "left", "right"].includes(cmd)) {
+        e.preventDefault();
         return;
       }
-      if (selected && !e.repeat) {
-        if (e.key === "Delete")
-          act(selected, e.shiftKey ? "permanent" : "trash");
-        if (e.key === "Enter" && !(e.target instanceof HTMLButtonElement)) {
-          e.preventDefault();
-          act(selected, "open");
-        }
-        if (e.ctrlKey && e.key === "c" && !window.getSelection()?.toString())
-          act(selected, "copy");
-      }
+      if (run(cmd)) e.preventDefault();
     };
     window.addEventListener("keydown", key);
     const types = ["mousedown", "mouseup", "auxclick"] as const;
@@ -460,6 +543,8 @@ export function Explorer({
     setDesc(order === field ? !desc : field !== "name");
   }
   function actions(r: Row) {
+    const targets = group(r);
+    const count = targets.length > 1 ? " (" + targets.length + ")" : "";
     const paths = marked.includes(r.path) ? marked : [r.path];
     return (
       <>
@@ -513,20 +598,35 @@ export function Explorer({
           <Search />
           {t("Cari di Google")}
         </button>
+        {!busy && !deleting && r.dir && folder && (
+          <button
+            onClick={() => {
+              setMenu(undefined);
+              rescan(r.path);
+            }}
+          >
+            <RefreshCw />
+            {t("Pindai folder ini saja")}
+          </button>
+        )}
         {!preview && (
           <>
             <hr />
-            <button disabled={blocked(r)} onClick={() => act(r, "trash")}>
+            <button
+              disabled={deleting || targets.some(blocked)}
+              onClick={() => act(r, "trash")}
+            >
               <Trash2 />
-              Recycle Bin <small>Del</small>
+              Recycle Bin{count} <small>{shortcut(bindings, "trash")}</small>
             </button>
             <button
-              disabled={blocked(r)}
+              disabled={deleting || targets.some(blocked)}
               className="danger"
               onClick={() => act(r, "permanent")}
             >
               <Trash2 />
-              {t("Hapus permanen")} <small>Shift+Del</small>
+              {t("Hapus permanen")}
+              {count} <small>{shortcut(bindings, "permanent")}</small>
             </button>
           </>
         )}
@@ -535,10 +635,10 @@ export function Explorer({
   }
   const popup = (r: Row, x: number, y: number) => {
     if (!marked.includes(r.path)) setMarked([]);
-    select(r);
+    if (!includes(r)) select(r);
     setMenu({
       x: Math.min(x, innerWidth - 290),
-      y: Math.min(y, innerHeight - 362),
+      y: Math.min(y, innerHeight - 416),
       r,
     });
   };
@@ -584,6 +684,12 @@ export function Explorer({
               {s.root} · {size(s.bytes)} {t("logis")} ·{" "}
               {counted(s.files, "file")} · {counted(s.folders, "folder")} ·{" "}
               {(s.ms / 1000).toFixed(2)} {t("dtk")}
+              {!!s.report?.reused && !s.cached && (
+                <>
+                  {" "}
+                  · {counted(s.report.reused, "file")} {t("digunakan kembali")}
+                </>
+              )}
             </p>
           )}
         </div>
@@ -592,6 +698,7 @@ export function Explorer({
         </button>
         <button
           className="primary"
+          disabled={deleting}
           onClick={() => (busy ? setReload((x) => x + 1) : rescan())}
         >
           <RefreshCw />
@@ -599,9 +706,22 @@ export function Explorer({
             ? t("Segarkan")
             : preview
               ? t("Pindai lokasi")
-              : t("Pindai ulang")}
+              : s.cached
+                ? t("Perbarui indeks")
+                : t("Pindai ulang")}
         </button>
       </header>
+      {s.cached && (
+        <small className="warn">
+          {t("Indeks tersimpan")} · {new Date(s.time).toLocaleString(locale())}{" "}
+          · {t("Perbarui indeks sebelum menghapus.")}
+        </small>
+      )}
+      {s.saved === false && !ignored.length && (
+        <small className="warn">
+          {t("Indeks tidak tersimpan. Hasil hanya tersedia di sesi ini.")}
+        </small>
+      )}
       {!busy && !!ignored.length && !preview && (
         <small className="warn" title={ignored.join("\n")}>
           <FolderMinus size={15} />
@@ -630,21 +750,21 @@ export function Explorer({
       {folder && (
         <div className="crumbs">
           <button
-            title={t("Mundur") + " (Backspace)"}
+            title={hint(t("Mundur"), "back")}
             disabled={!trail.length && !up}
             onClick={() => (trail.length ? move(true) : up && navigate(up[0]))}
           >
             <ArrowLeft />
           </button>
           <button
-            title={t("Maju") + " (Alt+→)"}
+            title={hint(t("Maju"), "forward")}
             disabled={!forward.length}
             onClick={() => move(false)}
           >
             <ArrowRight />
           </button>
           <button
-            title={t("Folder induk") + " (Alt+↑)"}
+            title={hint(t("Folder induk"), "up")}
             disabled={!up}
             onClick={() => up && navigate(up[0])}
           >
@@ -678,7 +798,7 @@ export function Explorer({
             <div
               className="address-bar"
               ref={crumbBar}
-              title={location + " (Ctrl+L)"}
+              title={hint(location, "address")}
               onClick={(e) => {
                 if (!(e.target as Element).closest("button")) focusAddress();
               }}
@@ -754,6 +874,26 @@ export function Explorer({
         >
           {hidden ? <Eye /> : <EyeOff />}
         </button>
+        {viewable && (
+          <div className="view-switch" role="group" aria-label={t("Tampilan")}>
+            <button
+              title={hint(t("Daftar"), "view")}
+              aria-label={t("Daftar")}
+              aria-pressed={!grid}
+              onClick={() => layout(false)}
+            >
+              <List />
+            </button>
+            <button
+              title={hint(t("Thumbnail"), "view")}
+              aria-label={t("Thumbnail")}
+              aria-pressed={grid}
+              onClick={() => layout(true)}
+            >
+              <LayoutGrid />
+            </button>
+          </div>
+        )}
       </div>
       {failure ? (
         <div className="empty">
@@ -779,7 +919,7 @@ export function Explorer({
           )}
         </div>
       ) : (
-        <div className="table" key={query + offset}>
+        <div className={grid ? "table gallery" : "table"} key={query + offset}>
           <div className="line head">
             {[
               ["name", t("Nama")],
@@ -800,27 +940,45 @@ export function Explorer({
               key={r.id}
               className={
                 "line item " +
-                ((
-                  marked.length
-                    ? marked.includes(r.path)
-                    : selected?.id === r.id
-                )
+                ((marked.length ? marked.includes(r.path) : includes(r))
                   ? "selected"
                   : "")
               }
-              onFocus={() => select(r)}
+              onFocus={(e) => {
+                if (
+                  !clicking.current &&
+                  e.target === e.currentTarget &&
+                  !includes(r)
+                )
+                  select(r);
+              }}
+              onMouseDown={(e) => {
+                if (e.ctrlKey || e.shiftKey || e.button === 2)
+                  e.preventDefault();
+              }}
               onClick={(e) => {
                 if (!(e.target as Element).closest("button,input")) {
+                  clicking.current = true;
                   e.currentTarget.focus();
+                  clicking.current = false;
                   if (e.ctrlKey && live && r.dir && !excluded(r.path))
                     toggle(r.path);
                   else setMarked([]);
+                  choose(r, e.ctrlKey, e.shiftKey);
                 }
-                select(r);
               }}
               onDoubleClick={() => act(r, "open")}
               onContextMenu={(e) => popup(r, e.clientX, e.clientY)}
             >
+              {grid && (
+                <Thumbnail
+                  key={JSON.stringify([r.path, r.modified, r.size])}
+                  row={r}
+                  generation={s.generation}
+                >
+                  {icon(r)}
+                </Thumbnail>
+              )}
               <div className="filename" title={r.path}>
                 {live && r.dir && !excluded(r.path) && (
                   <input
@@ -833,13 +991,13 @@ export function Explorer({
                     onChange={() => toggle(r.path)}
                   />
                 )}
-                {icon(r)}
+                {!grid && icon(r)}
                 <div className="min-w-0">
                   <span className="block truncate">{r.name}</span>
                   {full && <small className="truncate">{r.path}</small>}
                 </div>
               </div>
-              <div>
+              <div className="file-size">
                 <span
                   className={
                     r.dir && excluded(r.path)
@@ -877,20 +1035,27 @@ export function Explorer({
                   />
                 </div>
               </div>
-              <small>
-                {r.dir && r.started && !excluded(r.path) ? num(r.files) : "—"}
-              </small>
-              <small>
-                {r.modified
-                  ? new Date(r.modified * 1000).toLocaleDateString(locale())
-                  : "—"}
-              </small>
+              {!grid && (
+                <>
+                  <small>
+                    {r.dir && r.started && !excluded(r.path)
+                      ? num(r.files)
+                      : "—"}
+                  </small>
+                  <small>
+                    {r.modified
+                      ? new Date(r.modified * 1000).toLocaleDateString(locale())
+                      : "—"}
+                  </small>
+                </>
+              )}
               <Badge
                 row={r}
                 click={() => setDetail(r)}
                 google={() => act(r, "google")}
               />
               <button
+                className="item-actions"
                 title={t("Tindakan")}
                 onDoubleClick={(e) => e.stopPropagation()}
                 onClick={(e) =>
@@ -917,6 +1082,40 @@ export function Explorer({
             </button>
             <button onClick={() => setMarked([])}>{t("Batal")}</button>
           </>
+        ) : chosen.length > 1 ? (
+          <>
+            <small>
+              {counted(chosen.length, "item")} {t("dipilih")}
+            </small>
+            {chosen.some(blocked) ? (
+              <small className="warn truncate">
+                {s.cached
+                  ? t("Perbarui indeks sebelum menghapus.")
+                  : t(
+                      "Batalkan pilihan item yang dilindungi atau belum lengkap.",
+                    )}
+              </small>
+            ) : (
+              <small className="truncate">
+                {hint(t("Hapus permanen"), "permanent")}
+              </small>
+            )}
+            <button
+              className="exclude-action"
+              title={hint("Recycle Bin", "trash")}
+              disabled={deleting || chosen.some(blocked)}
+              onClick={() => act(chosen[0], "trash")}
+            >
+              <Trash2 />
+              Recycle Bin
+            </button>
+            <button
+              title={t("Batalkan pilihan")}
+              onClick={() => select(undefined)}
+            >
+              <X />
+            </button>
+          </>
         ) : (
           <small className="truncate" title={selected?.path}>
             {map
@@ -925,11 +1124,15 @@ export function Explorer({
                 t(" item pada halaman ini")
               : selected?.path ||
                 (preview
-                  ? t("Jelajah baca-saja · Ctrl+F mencari di folder ini")
-                  : t("Klik kanan untuk tindakan · Ctrl+F untuk mencari"))}
+                  ? t("Jelajah baca-saja")
+                  : t(
+                      "Ctrl+klik atau Shift+klik untuk memilih beberapa item",
+                    )) +
+                  " · " +
+                  hint(t("Cari"), "find")}
           </small>
         )}
-        {!marked.length && selected && (
+        {!marked.length && chosen.length === 1 && selected && (
           <button
             title={t("Salin lokasi")}
             onClick={() => act(selected, "copy")}

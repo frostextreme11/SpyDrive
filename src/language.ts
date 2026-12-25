@@ -1,4 +1,69 @@
 const english: Record<string, string> = {
+  "Batalkan pilihan item yang dilindungi atau belum lengkap.":
+    "Deselect protected or incomplete items.",
+  "Ctrl+klik atau Shift+klik untuk memilih beberapa item":
+    "Ctrl+click or Shift+click to select multiple items",
+  "Tunggu penghapusan selesai sebelum memindai.":
+    "Wait for deletion to finish before scanning.",
+  "Pilih semua di halaman": "Select all on this page",
+  dipilih: "selected",
+  "Batalkan pilihan": "Clear selection",
+  Menghapus: "Deleting",
+  "Anda tetap bisa menjelajahi folder dan drive.":
+    "You can keep browsing folders and drives.",
+  "dihapus.": "deleted.",
+  "belum dihapus.": "not deleted.",
+  "Ukuran diperbarui.": "Sizes updated.",
+  "Pilihan tidak valid.": "Invalid selection.",
+  "Indeks tersimpan": "Saved index",
+  "Membuka…": "Opening…",
+  "Buka indeks": "Open index",
+  "Hapus riwayat dan semua indeks lokal?":
+    "Clear history and all local indexes?",
+  "Indeks tidak tersedia. Pindai lokasi ini lagi.":
+    "Index unavailable. Scan this location again.",
+  "Indeks lokal tidak tersedia.": "Local index unavailable.",
+  "Ukuran indeks": "Index size",
+  Semua: "All",
+  Pertumbuhan: "Growth",
+  "Pindai lokasi yang sama dua kali tanpa mengabaikan folder untuk membandingkan ukuran.":
+    "Scan the same location twice without ignoring folders to compare sizes.",
+  "Hasil terbaru": "Latest scan",
+  "Perubahan total": "Net change",
+  "Ada item yang dilewati. Perubahan akses dapat memengaruhi hasil.":
+    "Some items were skipped. Access changes can affect the results.",
+  "Perubahan per folder": "Changes by folder",
+  "Hanya file langsung di tiap folder. Menampilkan hingga 20 kenaikan dan 20 penurunan terbesar.":
+    "Only files directly in each folder count. Up to 20 of the largest increases and 20 of the largest decreases are shown.",
+  Bertambah: "Increased",
+  Berkurang: "Decreased",
+  "Tidak ada perubahan ukuran dalam kategori ini.":
+    "No size changes in this category.",
+  "· Tidak ada di indeks terbaru": "· Missing from the latest index",
+  "Perbarui indeks sebelum menghapus.": "Update the index before deleting.",
+  "Pindai folder ini saja": "Scan just this folder",
+  "digunakan kembali": "reused",
+  "Perbarui indeks": "Update index",
+  "Indeks tidak tersimpan. Hasil hanya tersedia di sesi ini.":
+    "Index not saved. These results are available only for this session.",
+  "Ganti tampilan": "Toggle view",
+  "Baris sebelumnya": "Previous row",
+  "Baris berikutnya": "Next row",
+  "Kartu kiri": "Card to the left",
+  "Kartu kanan": "Card to the right",
+  "Tombol ini dicadangkan.": "This key is reserved.",
+  "Sudah digunakan untuk ": "Already assigned to ",
+  "Klik pintasan untuk mengganti atau + untuk menambah.":
+    "Click a shortcut to change it or + to add another.",
+  "Ganti pintasan": "Change shortcut",
+  "Tambah pintasan": "Add shortcut",
+  "Hapus pintasan": "Remove shortcut",
+  "Reset pintasan keyboard": "Reset keyboard shortcuts",
+  Tampilan: "View",
+  Daftar: "List",
+  "Jelajah baca-saja": "Read-only browsing",
+  "Klik kanan untuk tindakan": "Right-click for actions",
+
   Pengaturan: "Settings",
   Mundur: "Back",
   Maju: "Forward",

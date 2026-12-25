@@ -1,14 +1,76 @@
 // Run against the production bundle with a deterministic, offline Tauri bridge.
 import { JSDOM } from "jsdom";
-import { readdirSync } from "node:fs";
+import { readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import assert from "node:assert/strict";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
+
+// jsdom has no layout engine. Optionally measure the rendered cards in Chromium.
+function checkGallery(markup) {
+  const css = readdirSync("dist/assets").find((n) => n.endsWith(".css"));
+  const fixture = ".gallery-" + process.pid + ".tmp.html";
+  const html = `<!doctype html><meta charset="utf-8">
+    <link rel="stylesheet" href="dist/assets/${css}">
+    <div class="explorer" style="height:480px">${markup}</div>
+    <output></output><script>
+    const grid = document.querySelector(".gallery");
+    const samples = Array.from(grid.querySelectorAll(".item"));
+    for(let i=samples.length;i<120;i++) grid.append(samples[i%samples.length].cloneNode(true));
+    for(const width of [670, 1000, 1610, 795]){
+      grid.style.width=width+"px";
+      const rects=Array.from(grid.querySelectorAll(".item"), item=>item.getBoundingClientRect());
+      const columns=rects.findIndex(r=>r.top!==rects[0].top);
+      const gap=parseFloat(getComputedStyle(grid).rowGap);
+      if(columns<1 || gap<=0 || grid.scrollHeight<=grid.clientHeight) throw Error("Missing rows");
+      for(const [i,r] of rects.entries()){
+        if(Math.abs(r.width-r.height)>1) throw Error("Not square");
+        if(i>=columns && Math.abs(r.top-rects[i-columns].bottom-gap)>1) throw Error("Row spacing");
+      }
+    }
+    grid.remove();
+    document.querySelector("output").textContent="passed";
+    </script>`;
+  writeFileSync(fixture, html, { flag: "wx" });
+  try {
+    const result = execFileSync(
+      process.env.CHROME_PATH,
+      [
+        "--headless=new",
+        "--disable-background-networking",
+        "--no-first-run",
+        "--dump-dom",
+        pathToFileURL(fixture).href,
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 30000 },
+    );
+    assert.ok(
+      result.includes("<output>passed</output>"),
+      "Square cards must not overlap adjacent rows",
+    );
+  } finally {
+    unlinkSync(fixture);
+  }
+}
+
 test("browse and exclude during scan, navigate, localize, delete without rescan, and cancel", async () => {
   const dom = new JSDOM('<div id="root"></div>', {
     url: "http://tauri.localhost/",
   });
   const { window } = dom;
+  let thumbCalls = 0,
+    activeThumbs = 0,
+    peakThumbs = 0;
+  globalThis.IntersectionObserver = class {
+    constructor(fn) {
+      this.fn = fn;
+    }
+    observe() {
+      this.fn([{ isIntersecting: true }]);
+    }
+    disconnect() {}
+  };
   for (const key of [
     "window",
     "document",
@@ -27,6 +89,8 @@ test("browse and exclude during scan, navigate, localize, delete without rescan,
   let token,
     deleted = false;
   const requests = [];
+  const batches = [];
+  let resolveBatch;
   let finish,
     cancel,
     starts = 0,
@@ -36,13 +100,61 @@ test("browse and exclude during scan, navigate, localize, delete without rescan,
   window.__TAURI_INTERNALS__ = {
     invoke: async (command, args) => {
       switch (command) {
+        case "saved_scans":
+          return [{ root: first, time: 1700000000000, bytes: 512 }];
+        case "restore_scan":
+          return {
+            root: first,
+            time: 1700000000000,
+            bytes: 512,
+            files: 1,
+            folders: 1,
+            ms: 8,
+            skipped: 0,
+            generation: 8,
+            cached: true,
+            saved: true,
+            report: {
+              comparedAt: 1600000000000,
+              previousBytes: 12,
+              reused: 1,
+              incomplete: false,
+              changes: [
+                {
+                  path: first + "Project",
+                  before: 12,
+                  after: 512,
+                  exists: true,
+                },
+                { path: first + "Gone", before: 10, after: 0, exists: false },
+              ],
+            },
+          };
         case "resolve_folder":
           return args.input;
-        case "action":
-          assert.equal(args.kind, "trash");
+        case "delete_items":
           assert.equal(args.english, true);
+          batches.push(args);
+          if (args.permanent)
+            return new Promise((resolve) => {
+              resolveBatch = resolve;
+            });
           deleted = true;
-          return { files: 0, folders: 1, bytes: 0 };
+          return {
+            totals: { files: 0, folders: 1, bytes: 0 },
+            removed: args.items.map((r) => r.expected),
+            failed: [],
+          };
+        case "thumbnail": {
+          thumbCalls++;
+          activeThumbs++;
+          peakThumbs = Math.max(peakThumbs, activeThumbs);
+          await delay(12);
+          activeThumbs--;
+          return args.expected.endsWith("broken.mp4")
+            ? null
+            : "data:image/png;base64,iVBORw0KGgo=";
+        }
         case "drives":
           return [first, other].map((path) => ({
             path,
@@ -82,6 +194,29 @@ test("browse and exclude during scan, navigate, localize, delete without rescan,
           reads++;
           const location = args.location;
           const isRoot = location === first;
+          if (args.query.view === "large")
+            return {
+              total: 4,
+              crumbs: [[first, first]],
+              max: 2048,
+              skipped: 0,
+              rows: ["photo.jpg", "movie.mp4", "broken.mp4", "other.png"].map(
+                (name, i) => ({
+                  id: 10 + i,
+                  name,
+                  path: first + name,
+                  size: 512,
+                  dir: false,
+                  modified: 1,
+                  started: true,
+                  done: true,
+                  files: 1,
+                  safety: "Caution",
+                  partial: false,
+                  parent: 0,
+                }),
+              ),
+            };
           if (deleted && !isRoot && args.generation === 1)
             return {
               rows: [],
@@ -112,11 +247,12 @@ test("browse and exclude during scan, navigate, localize, delete without rescan,
             safety: "Unknown",
             modified: 0,
           };
+          const extra = args.generation === 1 ? ["Photos", "Videos"] : [];
           return {
             rows: isRoot
               ? [
                   row,
-                  ...["Windows", "Build", "Cache"].map((name, i) => ({
+                  ...["Windows", "Build", "Cache", ...extra].map((name, i) => ({
                     ...row,
                     id: i + 2,
                     path: first + name,
@@ -125,7 +261,7 @@ test("browse and exclude during scan, navigate, localize, delete without rescan,
                   })),
                 ]
               : [row],
-            total: isRoot ? 4 : 1,
+            total: isRoot ? 4 + extra.length : 1,
             crumbs: [[location, location]],
             max: 512,
             skipped: 0,
@@ -153,13 +289,52 @@ test("browse and exclude during scan, navigate, localize, delete without rescan,
       .querySelector(".item")
       .dispatchEvent(new window.MouseEvent("dblclick", { bubbles: true }));
   try {
+    if (process.env.CHROME_PATH) localStorage.fileView = "grid";
     await import(
       "./dist/assets/" +
         readdirSync("dist/assets").find((n) => n.endsWith(".js"))
     );
     await until(() => find("Pindai drive"));
+    await until(() => find("Buka indeks"));
+    find("Buka indeks").click();
+    await until(
+      () =>
+        find("Perbarui indeks") && has("Perbarui indeks sebelum menghapus."),
+    );
+    assert.equal(starts, 0);
+    await until(() => document.querySelector(".item"));
+    document.querySelector(".item").dispatchEvent(
+      new window.MouseEvent("contextmenu", {
+        bubbles: true,
+        clientX: 45,
+        clientY: 80,
+      }),
+    );
+    await until(() => find("Pindai folder ini saja"));
+    assert.ok(
+      [...document.querySelectorAll(".menu button")].some(
+        (b) => b.textContent.includes("Recycle Bin") && b.disabled,
+      ),
+    );
+    window.dispatchEvent(
+      new window.KeyboardEvent("keydown", { key: "Escape" }),
+    );
+    await until(() => !document.querySelector(".menu"));
+    find("Pertumbuhan").click();
+    await until(() => has("+500 B") && has("Gone"));
+    find("Bertambah").click();
+    await until(() => !has("Gone"));
+    document.querySelector(".growth-row").click();
+    await until(() => find("Perbarui indeks"));
+    find("Ganti drive").click();
+    await until(() => find("Pindai drive"));
     find("Pindai drive").click();
     await until(() => has("Menunggu") && find("Jeda"));
+    if (process.env.CHROME_PATH) {
+      checkGallery(document.querySelector(".gallery").outerHTML);
+      document.querySelector('[aria-label="Daftar"]').click();
+      await until(() => !document.querySelector(".gallery"));
+    }
     phase = 1;
     await until(() =>
       document.querySelector(".item")?.textContent.includes("≥ 256 B"),
@@ -261,9 +436,144 @@ test("browse and exclude during scan, navigate, localize, delete without rescan,
     change('select[aria-label="Mouse 4"]', "up");
     await until(() => JSON.parse(localStorage.bindings).mouse3 === "up");
     assert.equal(localStorage.language, "en");
+    document.querySelector('[data-command="view"] .assign').click();
+    await until(() => document.querySelector(".recording"));
+    press("f", { ctrlKey: true });
+    await until(() => has("Already assigned"));
+    press("h", { ctrlKey: true });
+    await until(() => !document.querySelector(".recording"));
+    assert.equal(JSON.parse(localStorage.bindings)["Ctrl+KeyH"], "view");
+    assert.equal(JSON.parse(localStorage.bindings)["Ctrl+KeyG"], "off");
+    document.querySelector('[data-command="back"] .add-key').click();
+    await until(() => document.querySelector(".recording"));
+    press("F8");
+    await until(() => !document.querySelector(".recording"));
+    assert.equal(JSON.parse(localStorage.bindings).F8, "back");
     press("Escape");
     await until(() => !document.querySelector(".prefs"));
     assert.ok(find("Rescan"));
+    press("g", { ctrlKey: true });
+    await delay(30);
+    assert.equal(document.querySelector(".gallery"), null);
+    press("h", { ctrlKey: true });
+    await until(() =>
+      document
+        .querySelector(".gallery .file-size")
+        ?.textContent.includes("512 B"),
+    );
+    assert.equal(localStorage.fileView, "grid");
+    assert.equal(thumbCalls, 0);
+    find("Large files").click();
+    await until(() => document.querySelectorAll(".gallery img").length === 3);
+    assert.equal(document.querySelectorAll(".gallery .file-size").length, 4);
+    if (process.env.CHROME_PATH)
+      checkGallery(document.querySelector(".gallery").outerHTML);
+    assert.equal(thumbCalls, 4);
+    assert.equal(peakThumbs, 2);
+    assert.ok(
+      document
+        .querySelector(".gallery .filename")
+        ?.textContent.includes(first + "photo.jpg"),
+    );
+    document.querySelector('[aria-label="List"]').click();
+    await until(() => !document.querySelector(".gallery"));
+    document.querySelector('[aria-label="Thumbnail"]').click();
+    await until(() => document.querySelectorAll(".gallery img").length === 3);
+    assert.equal(thumbCalls, 5);
+    const clickRow = async (i, options = {}) => {
+      const row = document.querySelectorAll(".item")[i];
+      row.dispatchEvent(
+        new window.MouseEvent("mousedown", {
+          bubbles: true,
+          cancelable: true,
+          ...options,
+        }),
+      );
+      row.dispatchEvent(
+        new window.MouseEvent("click", { bubbles: true, ...options }),
+      );
+      await delay(25);
+    };
+    await clickRow(0);
+    await clickRow(2, { ctrlKey: true });
+    assert.equal(document.querySelectorAll(".item.selected").length, 2);
+    rightClick("photo.jpg");
+    await until(
+      () => has("Permanently delete (2)") || has("Delete permanently (2)"),
+    );
+    press("Escape");
+    await delay(25);
+    press("Delete", { shiftKey: true });
+    await until(() => batches.length === 1 && has("Deleting"));
+    assert.deepEqual(
+      batches[0].items.map((r) => r.expected),
+      [first + "photo.jpg", first + "broken.mp4"],
+    );
+    assert.ok(!document.querySelector("main").hasAttribute("inert"));
+    assert.ok(!document.querySelector("nav").hasAttribute("inert"));
+    find("Explorer").click();
+    await until(() => has("Project"));
+    openFolder();
+    await until(() => has("hello.txt"));
+    await clickRow(0);
+    press("Delete", { shiftKey: true });
+    press("F5");
+    await delay(30);
+    assert.equal(starts, 1);
+    assert.equal(batches.length, 1);
+    press("F8");
+    await until(() => has("Project") && !has("hello.txt"));
+    find("Disk (D:)").click();
+    await until(() => has("elsewhere.txt") && has("Deleting"));
+    find("Disk (C:)").click();
+    await until(() => has("Project") && !has("elsewhere.txt"));
+    await clickRow(0);
+    resolveBatch({
+      totals: { files: 1, folders: 1, bytes: 512 },
+      removed: [first + "photo.jpg"],
+      failed: [first + "broken.mp4"],
+    });
+    await until(() => !has("Deleting") && has("not deleted") && has("Project"));
+    await until(() =>
+      document.querySelector(".item.selected")?.textContent.includes("Project"),
+    );
+    press("a", { ctrlKey: true });
+    await until(() => document.querySelectorAll(".item.selected").length === 6);
+    press("Delete", { shiftKey: true });
+    await delay(30);
+    assert.equal(batches.length, 1);
+    await clickRow(4);
+    await clickRow(5, { shiftKey: true });
+    await until(() => document.querySelectorAll(".item.selected").length === 2);
+    press("Delete", { shiftKey: true });
+    await until(() => batches.length === 2);
+    assert.deepEqual(
+      batches[1].items.map((r) => r.expected),
+      [first + "Photos", first + "Videos"],
+    );
+    resolveBatch(null);
+    await until(() => !has("Deleting"));
+    press("Escape");
+    await until(() => !document.querySelector(".item.selected"));
+    find("Explorer").click();
+    await until(() => document.querySelector(".gallery") && has("Project"));
+    openFolder();
+    await until(() => has("hello.txt"));
+    press("F8");
+    await until(() => !has("hello.txt") && has("Project"));
+    openFolder();
+    await until(() => has("hello.txt"));
+    prefs();
+    await until(() => document.querySelector(".prefs"));
+    document.querySelector(".reset-keys").click();
+    await until(
+      () => JSON.parse(localStorage.bindings)["Ctrl+KeyG"] === "view",
+    );
+    assert.equal(JSON.parse(localStorage.bindings).mouse3, "up");
+    press("Escape");
+    await until(() => !document.querySelector(".prefs"));
+    press("g", { ctrlKey: true });
+    await until(() => !document.querySelector(".gallery"));
     window.dispatchEvent(
       new window.MouseEvent("mousedown", { button: 3, bubbles: true }),
     );
@@ -275,6 +585,7 @@ test("browse and exclude during scan, navigate, localize, delete without rescan,
     press("Delete");
     await until(() => deleted && has("No matching items"));
     assert.equal(starts, 1);
+    assert.equal(batches.at(-1).permanent, false);
     assert.ok(document.querySelector(".address-bar").title.includes("Project"));
     prefs();
     await until(() => document.querySelector(".prefs"));

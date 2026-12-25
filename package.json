@@ -2,7 +2,7 @@
   "name": "spydrive",
   "private": true,
   "type": "module",
-  "version": "0.4.0",
+  "version": "0.7.0",
   "scripts": {
     "test:live": "npm run build && node --test live.test.mjs",
     "dev": "vite --port 5173 --strictPort",

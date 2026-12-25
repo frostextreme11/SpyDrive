@@ -142,7 +142,7 @@ fn permanent_delete_temporary_fixture_only() {
         .find(|n| n.name.as_ref() == "sample.bin")
         .unwrap();
     verify(&path, n, true).unwrap();
-    remove(&path, true).unwrap();
+    remove(std::slice::from_ref(&path), true).unwrap();
     assert!(!path.exists());
     assert!(fixture.0.join("sub/Video.MP4").is_file());
 }
@@ -152,6 +152,11 @@ fn benchmark_million_entries() {
     let f = Fixture::new();
     let mut db = indexed(&f.0);
     let meta = fs::metadata(f.0.join("sample.bin")).unwrap();
+    db.nodes.truncate(1);
+    db.nodes[0].first = 1;
+    db.nodes[0].end = 1_000_001;
+    db.nodes[0].files = 1_000_000;
+    db.nodes[0].size = 0;
     for i in 0..1_000_000u64 {
         let mut n = Node::new(
             format!("example-file-{i:07}.bin").into(),
@@ -160,6 +165,7 @@ fn benchmark_million_entries() {
             Safety::Unknown,
         );
         n.size = (i * 123457) % 1_000_000;
+        db.nodes[0].size += n.size;
         db.nodes.push(n);
     }
     let mut query = Query {
@@ -183,6 +189,15 @@ fn benchmark_million_entries() {
     let ids = db.filter(&query);
     println!("1M name search + sort {:?}", t.elapsed());
     assert_eq!(ids.len(), 1000);
+    let tmp = Fixture::new();
+    let mut store = Store::open(&tmp.0).unwrap();
+    let t = Instant::now();
+    store.save(&f.0, &db, 123, &Report::default()).unwrap();
+    println!("1M snapshot write {:?}", t.elapsed());
+    let t = Instant::now();
+    let saved = store.load(&f.0, false).unwrap();
+    assert_eq!(saved.index.nodes.len(), db.nodes.len());
+    println!("1M snapshot load {:?}", t.elapsed());
 }
 
 #[test]
@@ -369,7 +384,7 @@ fn deleted_subtree_keeps_session_and_unrelated_ids() {
         cache: Some((query.clone(), ids)),
     };
     fs::remove_dir_all(&sub).unwrap();
-    let totals = session.deleted(id);
+    let totals = session.deleted([(id, None)]);
     assert_eq!((totals.bytes, totals.files, totals.folders), (45, 1, 0));
     assert!(!session.index.nodes[0].partial);
     assert_eq!(session.generation, 42);
@@ -377,7 +392,7 @@ fn deleted_subtree_keeps_session_and_unrelated_ids() {
     assert_eq!(session.index.filter(&query), vec![kept]);
     assert!(session.index.locate(&sub).is_none());
     assert!(session.index.locate(&nested).is_none());
-    assert_eq!(session.deleted(id).bytes, 45);
+    assert_eq!(session.deleted([(id, None)]).bytes, 45);
 }
 #[test]
 fn delete_child_then_parent_updates_all_counts() {
@@ -387,13 +402,297 @@ fn delete_child_then_parent_updates_all_counts() {
     let parent = index.locate(&sub).unwrap();
     let child = index.children(parent).next().unwrap();
     fs::remove_file(sub.join("Video.MP4")).unwrap();
-    index.deleted(child);
+    index.deleted(child, Some(stamp(&fs::metadata(&sub).unwrap())));
     assert_eq!(index.nodes[parent as usize].files, 0);
     verify(&sub, &index.nodes[parent as usize], true).unwrap();
     fs::remove_dir(&sub).unwrap();
-    index.deleted(parent);
+    index.deleted(parent, None);
     assert_eq!(
         (index.omitted, index.nodes[0].files, index.nodes[0].size),
         (2, 1, 45)
     );
+}
+
+#[test]
+fn native_photo_thumbnail() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("wide.png");
+    let mut encoder = png::Encoder::new(fs::File::create(&path).unwrap(), 640, 360);
+    encoder.set_color(png::ColorType::Rgb);
+    let mut w = encoder.write_header().unwrap();
+    w.write_image_data(&vec![128; 640 * 360 * 3]).unwrap();
+    w.finish().unwrap();
+    let bytes = thumbnails::render(&path).expect("Windows PNG preview");
+    assert!(bytes.starts_with(b"\x89PNG"));
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    assert!(width <= 320 && width > height);
+}
+#[test]
+fn native_video_thumbnail_when_available() {
+    if std::env::var_os("SPYDRIVE_TEST_VIDEO").is_none() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let path = fixture.0.join("movie.mp4");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=10",
+            "-t",
+            "3",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "2",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(thumbnails::render(&path)
+        .expect("Windows MP4 preview")
+        .starts_with(b"\x89PNG"));
+}
+
+#[test]
+fn snapshot_roundtrip_update_and_remove() {
+    let fixture = Fixture::new();
+    let tmp = Fixture::new();
+    let root = &fixture.0;
+    let original = indexed(root);
+    let mut store = Store::open(&tmp.0).unwrap();
+    store
+        .save(root, &original, 777, &Report::default())
+        .unwrap();
+    drop(store);
+    let snap = snapshots::restore(&tmp.0, root).unwrap();
+    assert_eq!(snap.time, 777);
+    assert_eq!(snap.index.nodes[0].size, 1093);
+    let mut old = Baseline::new(snap);
+    fs::write(root.join("sub/Video.MP4"), [0; 3000]).unwrap();
+    let next = walk(root, &Control::default(), false, Some(&mut old)).unwrap();
+    assert_eq!(next.nodes[0].size, 3045);
+    let report = old.compare(&next);
+    assert_eq!(report.compared_at, 777);
+    assert_eq!(report.reused, 1);
+    assert_eq!(report.changes.len(), 1);
+    let growth = &report.changes[0];
+    assert_eq!(growth.path, root.join("sub"));
+    assert_eq!((growth.before, growth.after), (1048, 3000));
+    let mut store = Store::open(&tmp.0).unwrap();
+    store.save(root, &next, 999, &report).unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
+    assert_eq!(
+        store.load(root, false).unwrap().report.changes[0].after,
+        3000
+    );
+    store
+        .record_removals(&[root.join("sub/Video.MP4")])
+        .unwrap();
+    assert_eq!(store.list().unwrap().len(), 1);
+    let restored = store.load(root, false).unwrap();
+    assert_eq!(restored.index.nodes[0].size, 45);
+    assert_eq!(restored.index.nodes[0].files, 1);
+    assert_eq!(store.load(root, true).unwrap().index.nodes[0].size, 3045);
+    store.save(root, &next, 1001, &report).unwrap();
+    assert_eq!(store.load(root, false).unwrap().index.nodes[0].size, 3045);
+    store.clear().unwrap();
+    assert!(store.load(root, true).is_none());
+}
+#[test]
+fn snapshot_eviction_and_exclusions() {
+    let tmp = Fixture::new();
+    let mut store = Store::open(&tmp.0).unwrap();
+    let roots: Vec<_> = (0..5).map(|_| Fixture::new()).collect();
+    for (time, f) in roots.iter().enumerate() {
+        store
+            .save(&f.0, &indexed(&f.0), time as u64, &Report::default())
+            .unwrap();
+    }
+    assert_eq!(store.list().unwrap().len(), 4);
+    assert!(store.load(&roots[0].0, false).is_none());
+    let root = &roots[4].0;
+    let mut partial = indexed(root);
+    partial.ignored.insert(root.join("sub"));
+    assert!(store.save(root, &partial, 10, &Report::default()).is_none());
+    let before = store.load(root, false).unwrap();
+    assert_eq!(before.time, 4);
+    let old = Baseline::new(before);
+    fs::rename(root.join("sub"), root.join("renamed")).unwrap();
+    let report = old.compare(&indexed(root));
+    assert_eq!(report.changes.len(), 2);
+    assert!(report
+        .changes
+        .iter()
+        .any(|c| !c.exists && c.before == 1048 && c.after == 0));
+    assert!(report
+        .changes
+        .iter()
+        .any(|c| c.exists && c.after == 1048 && c.before == 0));
+}
+
+#[test]
+fn refresh_with_new_file_reuses_unchanged_neighbors() {
+    let f = Fixture::new();
+    let original = snapshots::Snapshot {
+        index: indexed(&f.0),
+        time: 1,
+        report: Report::default(),
+    };
+    fs::write(f.0.join("a-new.bin"), [1; 256]).unwrap();
+    let mut old = Baseline::new(original);
+    let next = walk(&f.0, &Control::default(), false, Some(&mut old)).unwrap();
+    assert_eq!(next.nodes[0].size, 1349);
+    let report = old.compare(&next);
+    assert_eq!(report.reused, 2);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].after, 301);
+}
+
+fn batch_app(root: &Path) -> App {
+    let app = App::default();
+    *app.data.lock().unwrap() = Some(Session {
+        generation: 3,
+        index: indexed(root),
+        cache: None,
+    });
+    app
+}
+fn selections(app: &App) -> Vec<Selection> {
+    let guard = app.data.lock().unwrap();
+    let db = &guard.as_ref().unwrap().index;
+    (1..db.nodes.len() as u32)
+        .map(|id| Selection {
+            id,
+            expected: db.path(id),
+        })
+        .collect()
+}
+#[test]
+fn mixed_batch_deduplicates_and_allows_readers() {
+    let f = Fixture::new();
+    fs::write(f.0.join("other.bin"), [3; 10]).unwrap();
+    fs::create_dir(f.0.join("another")).unwrap();
+    let app = batch_app(&f.0);
+    let mut items = selections(&app);
+    items.push(Selection {
+        id: items[0].id,
+        expected: items[0].expected.clone(),
+    });
+    let result = delete_batch(
+        &app,
+        3,
+        items,
+        true,
+        |targets| {
+            assert_eq!(targets.len(), 4);
+            assert!(app.data.try_lock().is_ok());
+            true
+        },
+        |paths, permanent| {
+            assert!(app.action.try_lock().is_err());
+            thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        let guard = app.data.try_lock().expect("browser must remain available");
+                        let db = &guard.as_ref().unwrap().index;
+                        assert_eq!(
+                            db.locate(&f.0.join("sub"))
+                                .map(|id| db.nodes[id as usize].files),
+                            Some(1)
+                        );
+                    })
+                    .join()
+                    .unwrap();
+            });
+            remove(paths, permanent)
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.removed.len(), 4);
+    assert!(result.failed.is_empty());
+    assert_eq!(
+        (
+            result.totals.bytes,
+            result.totals.files,
+            result.totals.folders
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(fs::read_dir(&f.0).unwrap().count(), 0);
+}
+
+#[test]
+fn partial_failure_updates_only_confirmed_removals() {
+    let f = Fixture::new();
+    let app = batch_app(&f.0);
+    let result = delete_batch(
+        &app,
+        3,
+        selections(&app),
+        false,
+        |_| true,
+        |_, permanent| {
+            assert!(!permanent);
+            fs::remove_file(f.0.join("sample.bin")).unwrap();
+            Err("cancelled".into())
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.removed, vec![f.0.join("sample.bin")]);
+    assert_eq!(result.failed, vec![f.0.join("sub")]);
+    assert_eq!(
+        (
+            result.totals.bytes,
+            result.totals.files,
+            result.totals.folders
+        ),
+        (1048, 1, 1)
+    );
+}
+
+#[test]
+fn invalid_or_cancelled_batch_never_executes() {
+    let f = Fixture::new();
+    let app = batch_app(&f.0);
+    assert!(delete_batch(
+        &app,
+        3,
+        selections(&app),
+        true,
+        |_| false,
+        |_, _| unreachable!()
+    )
+    .unwrap()
+    .is_none());
+    assert!(plan_delete(&app, 2, selections(&app)).is_err());
+    let mut invalid = selections(&app);
+    invalid[0].expected = f.0.join("wrong");
+    assert!(plan_delete(&app, 3, invalid).is_err());
+    app.restored.store(3, Ordering::SeqCst);
+    assert!(plan_delete(&app, 3, selections(&app)).is_err());
+    app.restored.store(0, Ordering::SeqCst);
+    assert!(delete_batch(
+        &app,
+        3,
+        selections(&app),
+        true,
+        |_| {
+            fs::write(f.0.join("sample.bin"), [0; 100]).unwrap();
+            true
+        },
+        |_, _| unreachable!()
+    )
+    .is_err());
+    assert!(f.0.join("sub/Video.MP4").exists());
+    fs::write(f.0.join("protected.sys"), [0; 3]).unwrap();
+    let app = batch_app(&f.0);
+    assert!(plan_delete(&app, 3, selections(&app)).is_err());
 }

@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod index;
+mod snapshots;
+use snapshots::{Baseline, Report, Store};
+mod thumbnails;
 use index::*;
 use serde::Serialize;
 use std::os::windows::fs::MetadataExt;
@@ -13,7 +16,7 @@ use std::{
     thread,
     time::Instant,
 };
-use tauri::State;
+use tauri::{Manager, State};
 use windows::{
     core::{w, HSTRING, PCWSTR},
     Win32::{
@@ -29,6 +32,7 @@ struct App {
     control: Arc<Control>,
     generation: AtomicU64,
     action: Mutex<()>,
+    restored: AtomicU64,
     scanning: std::sync::atomic::AtomicBool,
 }
 struct Session {
@@ -98,6 +102,10 @@ fn ignore_folders(app: State<App>, token: String, paths: Vec<PathBuf>) -> Result
 }
 #[derive(Serialize)]
 struct Summary {
+    time: u64,
+    saved: bool,
+    cached: bool,
+    report: Report,
     ignored: Vec<PathBuf>,
     generation: u64,
     root: String,
@@ -109,7 +117,13 @@ struct Summary {
     top: Vec<(String, u64)>,
 }
 #[tauri::command]
-async fn start(app: State<'_, App>, root: String, mode: u8, token: String) -> Result<Summary> {
+async fn start(
+    handle: tauri::AppHandle,
+    app: State<'_, App>,
+    root: String,
+    mode: u8,
+    token: String,
+) -> Result<Summary> {
     let gen = {
         let _lock = app
             .action
@@ -138,22 +152,147 @@ async fn start(app: State<'_, App>, root: String, mode: u8, token: String) -> Re
     let previous = app.data.lock().unwrap().take();
     let path = PathBuf::from(&root);
     let t = Instant::now();
-    let index = tauri::async_runtime::spawn_blocking(move || {
+    let dir = handle.path().app_local_data_dir().ok();
+    let (index, time, saved, report) = tauri::async_runtime::spawn_blocking(move || {
         drop(previous);
-        thread::spawn(move || scan(&path, &c))
-            .join()
-            .map_err(|_| "Scanner berhenti")?
+        thread::spawn(move || -> Result<_> {
+            valid(&path)?;
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+                THREAD_MODE_BACKGROUND_END,
+            };
+            let low_priority = c.mode.load(Ordering::Relaxed) != 2;
+            if low_priority {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+                }
+            }
+            let mut store = dir.and_then(|d| Store::open(&d));
+            let mut prior = store
+                .as_ref()
+                .and_then(|s| s.load(&path, true))
+                .map(Baseline::new);
+            if low_priority {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                }
+            }
+            let index = walk(&path, &c, false, prior.as_mut())?;
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let report = prior
+                .filter(|_| index.ignored.is_empty())
+                .map(|b| b.compare(&index))
+                .unwrap_or_default();
+            let saved = store
+                .as_mut()
+                .and_then(|s| s.save(&path, &index, time, &report))
+                .is_some();
+            Ok((index, time, saved, report))
+        })
+        .join()
+        .map_err(|_| "Scanner berhenti")?
     })
     .await
     .map_err(|e| e.to_string())??;
+    install(&app, gen, index, time, saved, false, report, t)
+}
+
+#[tauri::command]
+async fn saved_scans(handle: tauri::AppHandle) -> Result<Vec<snapshots::Saved>> {
+    let dir = handle
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::open(&dir)
+            .and_then(|s| s.list().ok())
+            .ok_or_else(|| "Indeks lokal tidak tersedia.".into())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn clear_scans(handle: tauri::AppHandle, app: State<'_, App>) -> Result<()> {
+    let _lock = app
+        .action
+        .try_lock()
+        .map_err(|_| "Operasi sedang berlangsung")?;
+    if app.scanning.load(Ordering::SeqCst) {
+        return Err("Pemindaian masih berjalan".into());
+    }
+    let dir = handle
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?;
+    Store::open(&dir)
+        .and_then(|s| s.clear().ok())
+        .ok_or("Indeks lokal tidak tersedia.")?;
+    if app.restored.swap(0, Ordering::SeqCst) != 0 {
+        app.data.lock().unwrap().take();
+    }
+    Ok(())
+}
+#[tauri::command]
+async fn restore_scan(
+    handle: tauri::AppHandle,
+    app: State<'_, App>,
+    root: PathBuf,
+) -> Result<Summary> {
+    let t = Instant::now();
+    let dir = handle
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?;
+    let initial = app.generation.load(Ordering::SeqCst);
+    let snapshot = tauri::async_runtime::spawn_blocking(move || snapshots::restore(&dir, &root))
+        .await
+        .map_err(|e| e.to_string())??;
+    let _lock = app
+        .action
+        .try_lock()
+        .map_err(|_| "Operasi sedang berlangsung")?;
+    if app.scanning.load(Ordering::SeqCst) || initial != app.generation.load(Ordering::SeqCst) {
+        return Err("Pemindaian digantikan".into());
+    }
+    let gen = app.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    install(
+        &app,
+        gen,
+        snapshot.index,
+        snapshot.time,
+        true,
+        true,
+        snapshot.report,
+        t,
+    )
+}
+
+fn install(
+    app: &App,
+    gen: u64,
+    index: Index,
+    time: u64,
+    saved: bool,
+    cached: bool,
+    report: Report,
+    t: Instant,
+) -> Result<Summary> {
+    let root = index.nodes[0].name.to_string();
     let n = &index.nodes[0];
     let mut top: Vec<_> = index
         .children(0)
         .map(|i| &index.nodes[i as usize])
-        .filter(|n| !n.ignored)
+        .filter(|n| !n.ignored && !n.removed)
         .collect();
     top.sort_unstable_by_key(|n| std::cmp::Reverse(n.size));
     let summary = Summary {
+        time,
+        saved,
+        cached,
+        report,
         generation: gen,
         root,
         files: n.files,
@@ -172,6 +311,8 @@ async fn start(app: State<'_, App>, root: String, mode: u8, token: String) -> Re
     if gen != app.generation.load(Ordering::SeqCst) {
         return Err("Pemindaian digantikan".into());
     }
+    app.restored
+        .store(if cached { gen } else { 0 }, Ordering::SeqCst);
     *db = Some(Session {
         generation: gen,
         index,
@@ -349,34 +490,47 @@ fn shell(target: &str) -> Result<()> {
     }
     Ok(())
 }
-fn remove(path: &Path, permanent: bool) -> Result<()> {
+// Submit one Shell operation for the whole selection, on a dedicated STA.
+fn remove(paths: &[PathBuf], permanent: bool) -> Result<()> {
+    #[cfg(test)]
+    for path in paths {
+        let relative = path.strip_prefix(std::env::temp_dir()).unwrap();
+        assert!(permanent && relative.components().count() == 2);
+        assert!(relative
+            .iter()
+            .next()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(&format!("spy-test-{}-", std::process::id())));
+        assert!(matches!(
+            path.file_name().unwrap().to_str(),
+            Some("sample.bin" | "sub" | "other.bin" | "another")
+        ));
+    }
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
             .map_err(|e| e.to_string())?;
         let result = (|| -> windows::core::Result<bool> {
             let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
-            let item: IShellItem =
-                SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
             let flags = if permanent {
                 FOF_WANTNUKEWARNING
             } else {
                 FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING
             };
             #[cfg(test)]
-            let flags = {
-                // Only the temporary fixture created by the test may bypass shell UI.
-                assert!(permanent && path.starts_with(std::env::temp_dir()));
-                assert_eq!(path.file_name().unwrap(), "sample.bin");
-                FOF_NO_UI | (flags & FOF_ALLOWUNDO)
-            };
+            let flags = FOF_NO_UI | (flags & FOF_ALLOWUNDO);
             op.SetOperationFlags(flags)?;
-            op.DeleteItem(&item, None)?;
+            for path in paths {
+                let item: IShellItem =
+                    SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
+                op.DeleteItem(&item, None)?;
+            }
             op.PerformOperations()?;
             Ok(!op.GetAnyOperationsAborted()?.as_bool())
         })();
         CoUninitialize();
-        if !result.map_err(|e| e.to_string())? || path.try_exists().unwrap_or(true) {
+        if !result.map_err(|e| e.to_string())? {
             return Err("Item belum dihapus atau operasi dibatalkan.".into());
         }
     }
@@ -408,10 +562,15 @@ struct Totals {
     folders: usize,
 }
 impl Session {
-    fn deleted(&mut self, id: u32) -> Totals {
+    fn deleted(&mut self, items: impl IntoIterator<Item = (u32, Option<u64>)>) -> Totals {
         self.cache = None;
-        let index = &mut self.index;
-        index.deleted(id);
+        for (id, modified) in items {
+            self.index.deleted(id, modified);
+        }
+        self.totals()
+    }
+    fn totals(&self) -> Totals {
+        let index = &self.index;
         let n = &index.nodes[0];
         Totals {
             bytes: n.size,
@@ -420,50 +579,257 @@ impl Session {
         }
     }
 }
+#[derive(serde::Deserialize)]
+struct Selection {
+    id: u32,
+    expected: PathBuf,
+}
+struct Target {
+    id: u32,
+    path: PathBuf,
+    node: Node,
+}
+
+fn lookup(db: &Index, id: u32, expected: &Path) -> Result<Target> {
+    let node = db
+        .nodes
+        .get(id as usize)
+        .filter(|n| id != 0 && !n.removed)
+        .ok_or("Item tidak tersedia")?;
+    let path = db.path(id);
+    if path.as_os_str() != expected.as_os_str() {
+        return Err("Pilihan berubah. Pilih ulang item.".into());
+    }
+    Ok(Target {
+        id,
+        path,
+        node: node.clone(),
+    })
+}
+
+fn plan_delete(app: &App, generation: u64, items: Vec<Selection>) -> Result<Vec<Target>> {
+    if generation == 0 || app.scanning.load(Ordering::SeqCst) {
+        return Err("Tunggu pemindaian selesai sebelum menghapus.".into());
+    }
+    if generation == app.restored.load(Ordering::SeqCst) {
+        return Err("Perbarui indeks sebelum menghapus.".into());
+    }
+    if items.is_empty() || items.len() > 120 {
+        return Err("Pilihan tidak valid.".into());
+    }
+    let guard = app.data.lock().unwrap();
+    let db = &guard
+        .as_ref()
+        .filter(|s| s.generation == generation)
+        .ok_or("Indeks berubah")?
+        .index;
+    let mut targets = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for item in items {
+        let target = lookup(db, item.id, &item.expected)?;
+        let n = &target.node;
+        if n.ignored || n.partial || !n.done || n.safety == Safety::Protected {
+            return Err("Item terlindungi atau pemindaian tidak lengkap.".into());
+        }
+        if ids.insert(item.id) {
+            targets.push(target);
+        }
+    }
+    // Search and Cleanup may show the same subtree at multiple depths.
+    targets.retain(|t| {
+        let mut parent = t.node.parent;
+        while parent != 0 {
+            if ids.contains(&parent) {
+                return false;
+            }
+            parent = db.nodes[parent as usize].parent;
+        }
+        true
+    });
+    Ok(targets)
+}
+
+fn confirm_delete(targets: &[Target], permanent: bool, english: bool) -> bool {
+    let title = match (permanent, english) {
+        (true, true) => "Permanently delete without using the Recycle Bin?",
+        (true, false) => "Hapus permanen tanpa Recycle Bin?",
+        (false, true) => "Move to the Recycle Bin?",
+        (false, false) => "Pindahkan ke Recycle Bin?",
+    };
+    let warning = match (permanent, english) {
+        (true, true) => "This cannot be undone.",
+        (true, false) => "Tindakan ini tidak dapat dibatalkan.",
+        (false, true) => "If Windows offers permanent deletion, cancel to keep the items.",
+        (false, false) => {
+            "Jika Windows menawarkan hapus permanen, pilih Batal untuk mempertahankan file."
+        }
+    };
+    let files: u64 = targets.iter().map(|v| v.node.files as u64).sum();
+    let bytes: u64 = targets.iter().map(|v| v.node.size).sum();
+    let mut lines = targets
+        .iter()
+        .take(8)
+        .map(|t| t.path.display().to_string())
+        .collect::<Vec<_>>();
+    if targets.len() > lines.len() {
+        lines.push(format!(
+            "+ {} {}",
+            targets.len() - lines.len(),
+            if english { "more" } else { "lainnya" }
+        ));
+    }
+    let count = targets.len();
+    let totals = if english {
+        format!("Items  {count}    Files  {files}    Bytes  {bytes}")
+    } else {
+        format!("{count} item    {files} file    {bytes} byte")
+    };
+    let msg = format!("{totals}\n{warning}\n\n{}", lines.join("\n"));
+    rfd::MessageDialog::new()
+        .set_title(title)
+        .set_description(msg)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes
+}
+
+#[derive(Serialize)]
+struct Deleted {
+    totals: Totals,
+    removed: Vec<PathBuf>,
+    failed: Vec<PathBuf>,
+}
+
+// The action lock serializes writers. Readers use only data, which is unlocked
+// throughout validation, confirmation, Windows I/O and snapshot persistence.
+fn delete_batch(
+    app: &App,
+    generation: u64,
+    items: Vec<Selection>,
+    permanent: bool,
+    confirm: impl FnOnce(&[Target]) -> bool,
+    execute: impl FnOnce(&[PathBuf], bool) -> Result<()>,
+) -> Result<Option<Deleted>> {
+    let _writer = app
+        .action
+        .try_lock()
+        .map_err(|_| "Tunggu operasi sebelumnya")?;
+    let targets = plan_delete(app, generation, items)?;
+    for t in &targets {
+        verify(&t.path, &t.node, true)?;
+    }
+    if !confirm(&targets) {
+        return Ok(None);
+    }
+    for t in &targets {
+        verify(&t.path, &t.node, true)?;
+    }
+    let paths = targets.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+    let outcome = execute(&paths, permanent);
+    // The Shell can cancel partway through. Never remove an unconfirmed entry
+    // from the index, including when Windows denies access to its metadata.
+    let (gone, remaining): (Vec<_>, Vec<_>) = targets.into_iter().partition(|t| {
+        fs::symlink_metadata(&t.path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    });
+    if gone.is_empty() {
+        outcome?;
+        return Err("Item belum dihapus atau operasi dibatalkan.".into());
+    }
+    let mut parent_times = std::collections::HashMap::new();
+    for t in &gone {
+        if let Some(parent) = t.path.parent() {
+            parent_times
+                .entry(t.node.parent)
+                .or_insert_with(|| fs::symlink_metadata(parent).ok().map(|m| stamp(&m)));
+        }
+    }
+    let mut guard = app.data.lock().unwrap();
+    let session = guard
+        .as_mut()
+        .filter(|s| s.generation == generation)
+        .ok_or("Indeks berubah")?;
+    let totals = session.deleted(
+        gone.iter()
+            .map(|t| (t.id, parent_times.get(&t.node.parent).copied().flatten())),
+    );
+    drop(guard);
+    Ok(Some(Deleted {
+        totals,
+        removed: gone.into_iter().map(|t| t.path).collect(),
+        failed: remaining.into_iter().map(|t| t.path).collect(),
+    }))
+}
+
+#[tauri::command]
+async fn delete_items(
+    handle: tauri::AppHandle,
+    generation: u64,
+    items: Vec<Selection>,
+    permanent: bool,
+    english: bool,
+) -> Result<Option<Deleted>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let app = handle.state::<App>();
+        let deleted = delete_batch(
+            &app,
+            generation,
+            items,
+            permanent,
+            |targets| confirm_delete(targets, permanent, english),
+            |paths, permanent| {
+                thread::scope(|scope| {
+                    scope
+                        .spawn(|| remove(paths, permanent))
+                        .join()
+                        .map_err(|_| "Operasi Windows gagal")?
+                })
+            },
+        )?;
+        if let Some(result) = &deleted {
+            if let Some(store) = handle
+                .path()
+                .app_local_data_dir()
+                .ok()
+                .and_then(|p| Store::open(&p))
+            {
+                let _ = store.record_removals(&result.removed);
+            }
+        }
+        Ok(deleted)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn action(
     app: State<'_, App>,
     generation: u64,
     id: u32,
     kind: String,
-    expected: String,
-    english: bool,
-) -> Result<Option<Totals>> {
-    let _lock = app
-        .action
-        .try_lock()
-        .map_err(|_| "Tunggu operasi sebelumnya")?;
-    let mut guard = app.data.lock().unwrap();
-    let preview;
-    let db = if generation == 0 {
-        if !matches!(kind.as_str(), "open" | "reveal" | "google") {
-            return Err("Tunggu pemindaian selesai sebelum menghapus.".into());
-        }
-        preview = app.control.preview.lock().unwrap();
-        &preview.as_ref().ok_or("Folder sudah berubah")?.index
+    expected: PathBuf,
+) -> Result<()> {
+    let Target { path, node: n, .. } = if generation == 0 {
+        let preview = app.control.preview.lock().unwrap();
+        lookup(
+            &preview.as_ref().ok_or("Folder sudah berubah")?.index,
+            id,
+            &expected,
+        )?
     } else {
-        if app.scanning.load(Ordering::SeqCst) && matches!(kind.as_str(), "trash" | "permanent") {
-            return Err("Pemindaian sedang berjalan".into());
-        }
-        &guard
-            .as_ref()
-            .filter(|s| s.generation == generation)
-            .ok_or("Indeks berubah")?
-            .index
+        let guard = app.data.lock().unwrap();
+        lookup(
+            &guard
+                .as_ref()
+                .filter(|s| s.generation == generation)
+                .ok_or("Indeks berubah")?
+                .index,
+            id,
+            &expected,
+        )?
     };
-    let n = db
-        .nodes
-        .get(id as usize)
-        .filter(|n| id != 0 && !n.removed)
-        .ok_or("Item tidak tersedia")?;
-    if n.ignored && generation != 0 && matches!(kind.as_str(), "trash" | "permanent") {
-        return Err("Folder diabaikan.".into());
-    }
-    let path = db.path(id);
     let name = path.to_str().ok_or("Path tidak valid")?;
-    if name != expected {
-        return Err("Pilihan berubah. Pilih ulang item.".into());
-    }
     if kind == "google" {
         let encoded = n
             .name
@@ -474,10 +840,9 @@ async fn action(
         shell(&format!(
             "https://www.google.com/search?q=Windows+is+it+safe+to+delete+%22{encoded}%22"
         ))?;
-        return Ok(None);
+        return Ok(());
     }
-    let delete = matches!(kind.as_str(), "trash" | "permanent");
-    verify(&path, n, delete)?;
+    verify(&path, &n, false)?;
     match kind.as_str() {
         "open" => shell(name)?,
         "reveal" => {
@@ -492,68 +857,17 @@ async fn action(
             .spawn()
             .map_err(|e| e.to_string())?;
         }
-        "trash" | "permanent" => {
-            let permanent = kind == "permanent";
-            let title = if english {
-                if permanent {
-                    "Permanently delete without using the Recycle Bin?"
-                } else {
-                    "Move to the Recycle Bin?"
-                }
-            } else if permanent {
-                "Hapus permanen tanpa Recycle Bin?"
-            } else {
-                "Pindahkan ke Recycle Bin?"
-            };
-            let msg = if english {
-                format!(
-                    "{}\n\nFiles  {}    Bytes  {}\n\n{}",
-                    name,
-                    n.files,
-                    n.size,
-                    if permanent {
-                        "This cannot be undone."
-                    } else {
-                        "If Windows offers permanent deletion, cancel to keep the item."
-                    }
-                )
-            } else {
-                format!(
-                    "{}\n\n{} file • {} byte\n\n{}",
-                    name,
-                    n.files,
-                    n.size,
-                    if permanent {
-                        "Tindakan ini tidak dapat dibatalkan."
-                    } else {
-                        "Jika Windows menawarkan hapus permanen, pilih Batal untuk mempertahankan file."
-                    }
-                )
-            };
-            if rfd::MessageDialog::new()
-                .set_title(title)
-                .set_description(msg)
-                .set_level(rfd::MessageLevel::Warning)
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show()
-                != rfd::MessageDialogResult::Yes
-            {
-                return Ok(None);
-            }
-            verify(&path, n, true)?;
-            thread::spawn(move || remove(&path, permanent))
-                .join()
-                .map_err(|_| "Operasi Windows gagal")??;
-            return Ok(Some(guard.as_mut().ok_or("Indeks berubah")?.deleted(id)));
-        }
         _ => return Err("Operasi tidak dikenal".into()),
     }
-    Ok(None)
+    Ok(())
 }
 fn main() {
     tauri::Builder::default()
         .manage(App::default())
         .invoke_handler(tauri::generate_handler![
+            saved_scans,
+            restore_scan,
+            clear_scans,
             drives,
             pick,
             control,
@@ -561,8 +875,10 @@ fn main() {
             start,
             page,
             action,
+            delete_items,
             ignore_folders,
-            resolve_folder
+            resolve_folder,
+            thumbnails::thumbnail
         ])
         .run(tauri::generate_context!())
         .expect("SpyDrive");
